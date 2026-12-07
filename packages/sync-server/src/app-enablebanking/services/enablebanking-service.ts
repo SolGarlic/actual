@@ -251,6 +251,25 @@ function deriveTransactionId(
   return count === 0 ? base : `${base}-${count}`;
 }
 
+// Some banks (a BPI credit card) put each transaction's position in the
+// response in `entry_reference`: 000…001, 000…002, and so on. The same number
+// then means another transaction on the next fetch, so it cannot be used as an
+// id. A counter like that is zero-padded and never exceeds the number of
+// transactions returned, unlike a bank's own sequence of references.
+function hasPositionalReferences(
+  transactions: EnableBankingTransaction[],
+): boolean {
+  const references = transactions.flatMap(tx => tx.entry_reference || []);
+  return (
+    references.length > 0 &&
+    references.every(
+      reference =>
+        /^0{6,}\d+$/.test(reference) &&
+        Number(reference) <= transactions.length,
+    )
+  );
+}
+
 // Normalizes one response, in the bank's order, and derives the ids the bank
 // did not send (see `deriveTransactionId`). Booked postings are numbered
 // before pending ones, and postings Actual cannot import are left without an
@@ -261,6 +280,12 @@ export function normalizeTransactions(
 ): BankSyncTransaction[] {
   const normalized = transactions.map(tx => normalizeTransaction(tx, options));
   const derivedIdCounts = new Map<string, number>();
+
+  if (hasPositionalReferences(transactions)) {
+    normalized.forEach((tx, index) => {
+      tx.transactionId = transactions[index].transaction_id || '';
+    });
+  }
 
   for (const isBooked of [true, false]) {
     normalized.forEach((tx, index) => {

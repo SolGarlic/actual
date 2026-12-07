@@ -605,12 +605,9 @@ describe('swapCreditDebit', () => {
   });
 
   it('applies to every transaction of a response', () => {
-    const result = normalizeTransactions(
-      [cardPurchase, cardPayment],
-      {
-        swapCreditDebit: true,
-      },
-    );
+    const result = normalizeTransactions([cardPurchase, cardPayment], {
+      swapCreditDebit: true,
+    });
     expect(result.map(t => t.transactionAmount.amount)).toEqual([
       '-4.99',
       '103.86',
@@ -658,5 +655,75 @@ describe('swapCreditDebit', () => {
       ).balanceAmount.amount,
     ).toBe(0);
     expect(normalizeBalance(mockBalance).balanceAmount.amount).toBe(123456);
+  });
+});
+
+describe('positional entry references', () => {
+  const position = (n: number) => String(n).padStart(100, '0');
+
+  const cardTx = (
+    reference: string,
+    date: string,
+    amount: string,
+    fetchedOn = '2026-12-07',
+  ) => ({
+    entry_reference: reference,
+    transaction_amount: { amount, currency: 'EUR' },
+    credit_debit_indicator: 'CRDT' as const,
+    status: 'BOOK' as const,
+    booking_date: fetchedOn,
+    transaction_date: date,
+    remittance_information: ['SHOP ' + amount],
+  });
+
+  const ids = (transactions: Parameters<typeof normalizeTransactions>[0]) =>
+    normalizeTransactions(transactions).map(tx => tx.transactionId);
+
+  it('keeps the same id when the position and fetch date change', () => {
+    const [first, second] = ids([
+      cardTx(position(1), '2026-11-02', '8.19'),
+      cardTx(position(2), '2026-11-01', '4.99'),
+    ]);
+
+    const next = ids([
+      cardTx(position(1), '2026-11-30', '12.00', '2026-12-08'),
+      cardTx(position(2), '2026-11-02', '8.19', '2026-12-08'),
+      cardTx(position(3), '2026-11-01', '4.99', '2026-12-08'),
+    ]);
+
+    expect(next.slice(1)).toEqual([first, second]);
+    expect(first).toMatch(/^derived-/);
+    expect(next[0]).not.toBe(first);
+  });
+
+  it('tells identical transactions apart', () => {
+    const [a, b] = ids([
+      cardTx(position(1), '2026-11-01', '10.54'),
+      cardTx(position(2), '2026-11-01', '10.54'),
+    ]);
+
+    expect(b).toBe(a + '-1');
+  });
+
+  it('also catches a counter that restarts on each page', () => {
+    const result = ids([
+      cardTx(position(1), '2026-11-02', '8.19'),
+      cardTx(position(1), '2026-11-01', '4.99'),
+    ]);
+
+    expect(new Set(result).size).toBe(2);
+    expect(result.every(id => id.startsWith('derived-'))).toBe(true);
+  });
+
+  it.each([
+    ["a bank's own zero-padded sequence", ['000000004774905613']],
+    ['references that are not zero-padded', ['1', '2']],
+    ['text references', ['REF-0000001']],
+  ])('keeps %s', (_case, references) => {
+    const result = ids(
+      references.map(reference => cardTx(reference, '2026-11-01', '1.00')),
+    );
+
+    expect(result).toEqual(references);
   });
 });
