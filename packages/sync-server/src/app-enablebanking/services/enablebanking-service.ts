@@ -257,8 +257,9 @@ function deriveTransactionId(
 // id so they never take a number.
 export function normalizeTransactions(
   transactions: EnableBankingTransaction[],
+  swapCreditDebit = false,
 ): BankSyncTransaction[] {
-  const normalized = transactions.map(normalizeTransaction);
+  const normalized = transactions.map(tx => normalizeTransaction(tx));
   const derivedIdCounts = new Map<string, number>();
 
   for (const isBooked of [true, false]) {
@@ -273,7 +274,28 @@ export function normalizeTransactions(
     }
   }
 
-  return normalized;
+  if (!swapCreditDebit) {
+    return normalized;
+  }
+
+  // Ids stay as derived from what the bank sent, so turning the swap on does
+  // not import the same transactions a second time.
+  return transactions.map((tx, index) => ({
+    ...normalizeTransaction(swapIndicator(tx)),
+    transactionId: normalized[index].transactionId,
+  }));
+}
+
+function swapIndicator(
+  tx: EnableBankingTransaction,
+): EnableBankingTransaction {
+  if (tx.credit_debit_indicator === 'CRDT') {
+    return { ...tx, credit_debit_indicator: 'DBIT' };
+  }
+  if (tx.credit_debit_indicator === 'DBIT') {
+    return { ...tx, credit_debit_indicator: 'CRDT' };
+  }
+  return tx;
 }
 
 export function normalizeTransaction(

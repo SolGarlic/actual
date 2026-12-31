@@ -562,6 +562,16 @@ bankSync.post(
   '/transactions',
   handleError(async (req: Request, res: Response) => {
     const { accountId, startDate, aspspName, importPending } = req.body || {};
+    // Accounts listed on the server have credit and debit swapped, so every
+    // client, official ones included, receives the same sign.
+    const swapCreditDebit = (process.env.ENABLEBANKING_SWAP_ACCOUNTS ?? '')
+      .split(',')
+      .map(id => id.trim())
+      .filter(Boolean)
+      .includes(accountId);
+    console.log(
+      `Enable Banking account ${accountId}: swap=${swapCreditDebit}`,
+    );
 
     if (!accountId || !startDate) {
       res.send({
@@ -595,7 +605,14 @@ bankSync.post(
           accountId,
           psuHeaders,
         );
-        balances = balanceResult.balances.map(normalizeBalance);
+        balances = balanceResult.balances.map(raw => {
+          const balance = normalizeBalance(raw);
+          const { amount } = balance.balanceAmount;
+          if (swapCreditDebit && amount !== 0) {
+            balance.balanceAmount.amount = -amount;
+          }
+          return balance;
+        });
       } catch (err) {
         debug('Failed to fetch account balances');
         debugSensitive(
@@ -628,7 +645,7 @@ bankSync.post(
       const booked: ReturnType<typeof normalizeTransactions> = [];
       const pending: ReturnType<typeof normalizeTransactions> = [];
 
-      for (const normalized of normalizeTransactions(rawTransactions)) {
+      for (const normalized of normalizeTransactions(rawTransactions, swapCreditDebit)) {
         // Drop records Actual's client can't insert (empty/non-ISO date or
         // non-numeric amount) — one of them would otherwise abort the entire
         // account sync. Pending transactions that carry a date are unaffected.
