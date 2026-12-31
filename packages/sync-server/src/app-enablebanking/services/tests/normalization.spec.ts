@@ -530,3 +530,200 @@ describe('normalizeAccount', () => {
     expect(result.institution).toBe('Unknown');
   });
 });
+
+describe('swapCreditDebit', () => {
+  // A card that reports purchases as CRDT and payments as DBIT.
+  const cardPurchase: EnableBankingTransaction = {
+    entry_reference: 'ref-card-1',
+    transaction_amount: { currency: 'EUR', amount: '4.99' },
+    credit_debit_indicator: 'CRDT',
+    status: 'BOOK',
+    booking_date: '2026-11-12',
+    creditor: { name: 'Merchant' },
+    debtor: { name: 'Card Holder' },
+    remittance_information: ['Card purchase'],
+  };
+  const cardPayment: EnableBankingTransaction = {
+    entry_reference: 'ref-card-2',
+    transaction_amount: { currency: 'EUR', amount: '103.86' },
+    credit_debit_indicator: 'DBIT',
+    status: 'BOOK',
+    booking_date: '2026-11-12',
+    creditor: { name: 'Card Issuer' },
+    debtor: { name: 'Card Holder' },
+    remittance_information: ['Automatic payment'],
+  };
+
+  it('keeps the bank indicator by default', () => {
+    expect(normalizeTransaction(cardPurchase)).toMatchObject({
+      credit_debit_indicator: 'CRDT',
+      transactionAmount: { amount: '4.99', currency: 'EUR' },
+      payeeName: 'Card Holder',
+    });
+    expect(
+      normalizeTransaction(cardPurchase, { swapCreditDebit: false }),
+    ).toEqual(normalizeTransaction(cardPurchase));
+  });
+
+  it('turns a CRDT sample into a DBIT outflow with the merchant as payee', () => {
+    expect(
+      normalizeTransaction(cardPurchase, { swapCreditDebit: true }),
+    ).toMatchObject({
+      credit_debit_indicator: 'DBIT',
+      transactionAmount: { amount: '-4.99', currency: 'EUR' },
+      payeeName: 'Merchant',
+    });
+  });
+
+  it('turns a DBIT sample into a CRDT inflow with the debtor as payee', () => {
+    expect(
+      normalizeTransaction(cardPayment, { swapCreditDebit: true }),
+    ).toMatchObject({
+      credit_debit_indicator: 'CRDT',
+      transactionAmount: { amount: '103.86', currency: 'EUR' },
+      payeeName: 'Card Holder',
+    });
+  });
+
+  it('leaves transactions without an indicator untouched', () => {
+    const { credit_debit_indicator: _indicator, ...withoutIndicator } =
+      cardPurchase;
+    const result = normalizeTransaction(
+      {
+        ...withoutIndicator,
+        transaction_amount: { currency: 'EUR', amount: '-7.00' },
+      },
+      { swapCreditDebit: true },
+    );
+    expect(result.transactionAmount.amount).toBe('-7.00');
+    expect(result.credit_debit_indicator).toBeUndefined();
+  });
+
+  it('does not mutate its input', () => {
+    normalizeTransaction(cardPurchase, { swapCreditDebit: true });
+    expect(cardPurchase.credit_debit_indicator).toBe('CRDT');
+  });
+
+  it('applies to every transaction of a response', () => {
+    const result = normalizeTransactions([cardPurchase, cardPayment], {
+      swapCreditDebit: true,
+    });
+    expect(result.map(t => t.transactionAmount.amount)).toEqual([
+      '-4.99',
+      '103.86',
+    ]);
+  });
+
+  it('derives ids from the bank fields, not from the swapped indicator', () => {
+    const withoutId = (
+      indicator: 'CRDT' | 'DBIT',
+    ): EnableBankingTransaction => ({
+      transaction_amount: { currency: 'EUR', amount: '10.00' },
+      credit_debit_indicator: indicator,
+      status: 'BOOK',
+      booking_date: '2026-11-12',
+      remittance_information: ['Same text'],
+    });
+    const idOf = (indicator: 'CRDT' | 'DBIT', swapCreditDebit: boolean) =>
+      normalizeTransactions([withoutId(indicator)], {
+        swapCreditDebit,
+      })[0].transactionId;
+
+    // The same bank transaction keeps its id when the option is toggled...
+    expect(idOf('DBIT', true)).toBe(idOf('DBIT', false));
+    expect(idOf('CRDT', true)).toBe(idOf('CRDT', false));
+    // ...and two distinct transactions never share one.
+    expect(idOf('DBIT', true)).not.toBe(idOf('CRDT', false));
+  });
+
+  it('reverses the balance with the transactions', () => {
+    expect(
+      normalizeBalance(mockBalance, { swapCreditDebit: true }).balanceAmount
+        .amount,
+    ).toBe(-123456);
+    expect(
+      normalizeBalance(mockNegativeBalance, { swapCreditDebit: true })
+        .balanceAmount.amount,
+    ).toBe(5075);
+    expect(
+      normalizeBalance(
+        {
+          balance_amount: { currency: 'EUR', amount: '0' },
+          balance_type: 'CLAV',
+        },
+        { swapCreditDebit: true },
+      ).balanceAmount.amount,
+    ).toBe(0);
+    expect(normalizeBalance(mockBalance).balanceAmount.amount).toBe(123456);
+  });
+});
+
+describe('positional entry references', () => {
+  const position = (n: number) => String(n).padStart(100, '0');
+
+  const cardTx = (
+    reference: string,
+    date: string,
+    amount: string,
+    fetchedOn = '2026-12-07',
+  ) => ({
+    entry_reference: reference,
+    transaction_amount: { amount, currency: 'EUR' },
+    credit_debit_indicator: 'CRDT' as const,
+    status: 'BOOK' as const,
+    booking_date: fetchedOn,
+    transaction_date: date,
+    remittance_information: ['SHOP ' + amount],
+  });
+
+  const ids = (transactions: Parameters<typeof normalizeTransactions>[0]) =>
+    normalizeTransactions(transactions).map(tx => tx.transactionId);
+
+  it('keeps the same id when the position and fetch date change', () => {
+    const [first, second] = ids([
+      cardTx(position(1), '2026-11-02', '8.19'),
+      cardTx(position(2), '2026-11-01', '4.99'),
+    ]);
+
+    const next = ids([
+      cardTx(position(1), '2026-11-30', '12.00', '2026-12-08'),
+      cardTx(position(2), '2026-11-02', '8.19', '2026-12-08'),
+      cardTx(position(3), '2026-11-01', '4.99', '2026-12-08'),
+    ]);
+
+    expect(next.slice(1)).toEqual([first, second]);
+    expect(first).toMatch(/^derived-/);
+    expect(next[0]).not.toBe(first);
+  });
+
+  it('tells identical transactions apart', () => {
+    const [a, b] = ids([
+      cardTx(position(1), '2026-11-01', '10.54'),
+      cardTx(position(2), '2026-11-01', '10.54'),
+    ]);
+
+    expect(b).toBe(a + '-1');
+  });
+
+  it('also catches a counter that restarts on each page', () => {
+    const result = ids([
+      cardTx(position(1), '2026-11-02', '8.19'),
+      cardTx(position(1), '2026-11-01', '4.99'),
+    ]);
+
+    expect(new Set(result).size).toBe(2);
+    expect(result.every(id => id.startsWith('derived-'))).toBe(true);
+  });
+
+  it.each([
+    ["a bank's own zero-padded sequence", ['000000004774905613']],
+    ['references that are not zero-padded', ['1', '2']],
+    ['text references', ['REF-0000001']],
+  ])('keeps %s', (_case, references) => {
+    const result = ids(
+      references.map(reference => cardTx(reference, '2026-11-01', '1.00')),
+    );
+
+    expect(result).toEqual(references);
+  });
+});

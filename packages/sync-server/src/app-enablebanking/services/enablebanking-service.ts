@@ -251,56 +251,89 @@ function deriveTransactionId(
   return count === 0 ? base : `${base}-${count}`;
 }
 
+// Some banks (a BPI credit card) put each transaction's position in the
+// response in `entry_reference`: 000…001, 000…002, and so on. The same number
+// then means another transaction on the next fetch, so it cannot be used as an
+// id. A counter like that is zero-padded and never exceeds the number of
+// transactions returned, unlike a bank's own sequence of references.
+function hasPositionalReferences(
+  transactions: EnableBankingTransaction[],
+): boolean {
+  const references = transactions.flatMap(tx => tx.entry_reference || []);
+  return (
+    references.length > 0 &&
+    references.every(
+      reference =>
+        /^0{6,}\d+$/.test(reference) &&
+        Number(reference) <= transactions.length,
+    )
+  );
+}
+
 // Normalizes one response, in the bank's order, and derives the ids the bank
 // did not send (see `deriveTransactionId`). Booked postings are numbered
 // before pending ones, and postings Actual cannot import are left without an
 // id so they never take a number.
 export function normalizeTransactions(
   transactions: EnableBankingTransaction[],
-  swapCreditDebit = false,
+  options: NormalizeTransactionOptions = {},
 ): BankSyncTransaction[] {
-  const normalized = transactions.map(tx => normalizeTransaction(tx));
+  const normalized = transactions.map(tx => normalizeTransaction(tx, options));
   const derivedIdCounts = new Map<string, number>();
 
+  if (hasPositionalReferences(transactions)) {
+    normalized.forEach((tx, index) => {
+      tx.transactionId = transactions[index].transaction_id || '';
+    });
+  }
+
   for (const isBooked of [true, false]) {
-    for (const tx of normalized) {
+    normalized.forEach((tx, index) => {
       if (
         !tx.transactionId &&
         tx.booked === isBooked &&
         isImportableTransaction(tx)
       ) {
-        tx.transactionId = deriveTransactionId(tx, derivedIdCounts);
+        // Derive the id from the transaction as the bank sent it, so it does
+        // not change with the swapCreditDebit option.
+        tx.transactionId = deriveTransactionId(
+          transactions[index],
+          derivedIdCounts,
+        );
       }
-    }
+    });
   }
 
-  if (!swapCreditDebit) {
-    return normalized;
-  }
-
-  // Ids stay as derived from what the bank sent, so turning the swap on does
-  // not import the same transactions a second time.
-  return transactions.map((tx, index) => ({
-    ...normalizeTransaction(swapIndicator(tx)),
-    transactionId: normalized[index].transactionId,
-  }));
+  return normalized;
 }
 
+export type NormalizeTransactionOptions = {
+  // Some banks report credit/debit the wrong way round (e.g. card purchases
+  // as CRDT). When set, CRDT and DBIT are swapped before the sign and the
+  // counterparty are derived, so amount, indicator and payee stay coherent.
+  swapCreditDebit?: boolean;
+};
+
 function swapIndicator(
-  tx: EnableBankingTransaction,
-): EnableBankingTransaction {
-  if (tx.credit_debit_indicator === 'CRDT') {
-    return { ...tx, credit_debit_indicator: 'DBIT' };
-  }
-  if (tx.credit_debit_indicator === 'DBIT') {
-    return { ...tx, credit_debit_indicator: 'CRDT' };
-  }
-  return tx;
+  indicator: EnableBankingTransaction['credit_debit_indicator'],
+): EnableBankingTransaction['credit_debit_indicator'] {
+  if (indicator === 'CRDT') return 'DBIT';
+  if (indicator === 'DBIT') return 'CRDT';
+  return indicator;
 }
 
 export function normalizeTransaction(
-  tx: EnableBankingTransaction,
+  rawTx: EnableBankingTransaction,
+  { swapCreditDebit = false }: NormalizeTransactionOptions = {},
 ): BankSyncTransaction {
+  // Swap before anything reads the direction, so the sign and the
+  // counterparty agree.
+  const tx = swapCreditDebit
+    ? {
+        ...rawTx,
+        credit_debit_indicator: swapIndicator(rawTx.credit_debit_indicator),
+      }
+    : rawTx;
   const transactionId = tx.entry_reference || tx.transaction_id || '';
   const bookingDate =
     tx.booking_date || tx.value_date || tx.transaction_date || '';
@@ -376,8 +409,14 @@ export function isImportableTransaction(tx: BankSyncTransaction): boolean {
   );
 }
 
-export function normalizeBalance(bal: EnableBankingBalance): BankSyncBalance {
-  const amount = Math.round(parseFloat(bal.balance_amount.amount) * 100);
+export function normalizeBalance(
+  bal: EnableBankingBalance,
+  { swapCreditDebit = false }: NormalizeTransactionOptions = {},
+): BankSyncBalance {
+  const rounded = Math.round(parseFloat(bal.balance_amount.amount) * 100);
+  // Reverse the balance with the transactions, so the opening balance the
+  // client derives from both stays consistent. `|| 0` avoids a negative zero.
+  const amount = swapCreditDebit ? -rounded || 0 : rounded;
   return {
     balanceAmount: {
       amount,
